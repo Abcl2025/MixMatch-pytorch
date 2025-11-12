@@ -39,7 +39,7 @@ parser.add_argument('--resume', default='', type=str, metavar='PATH',
 parser.add_argument('--manualSeed', type=int, default=0, help='manual seed')
 #Device options
 parser.add_argument('--gpu', default='0', type=str,
-                    help='id(s) for CUDA_VISIBLE_DEVICES')
+                    help='id(s) for CUDA_VISIBLE_DEVICES (ignored for CPU)')
 #Method options
 parser.add_argument('--n-labeled', type=int, default=250,
                         help='Number of labeled data')
@@ -52,13 +52,11 @@ parser.add_argument('--lambda-u', default=75, type=float)
 parser.add_argument('--T', default=0.5, type=float)
 parser.add_argument('--ema-decay', default=0.999, type=float)
 
-
 args = parser.parse_args()
 state = {k: v for k, v in args._get_kwargs()}
 
-# Use CUDA
-os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
-use_cuda = torch.cuda.is_available()
+# Disable CUDA explicitly for CPU-only execution
+use_cuda = False
 
 # Random seed
 if args.manualSeed is None:
@@ -96,31 +94,29 @@ def main():
 
     def create_model(ema=False):
         model = models.WideResNet(num_classes=10)
-        model = model.cuda()
-
+        # No .cuda() for CPU
         if ema:
             for param in model.parameters():
                 param.detach_()
-
         return model
 
     model = create_model()
     ema_model = create_model(ema=True)
 
-    cudnn.benchmark = True
+    # cudnn.benchmark is irrelevant for CPU
     print('    Total params: %.2fM' % (sum(p.numel() for p in model.parameters())/1000000.0))
 
     train_criterion = SemiLoss()
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
-    ema_optimizer= WeightEMA(model, ema_model, alpha=args.ema_decay)
+    ema_optimizer = WeightEMA(model, ema_model, alpha=args.ema_decay)
     start_epoch = 0
 
     # Resume
     title = 'noisy-cifar-10'
     if args.resume:
-        # Load checkpoint.
+        # Load checkpoint
         print('==> Resuming from checkpoint..')
         assert os.path.isfile(args.resume), 'Error: no checkpoint directory found!'
         args.out = os.path.dirname(args.resume)
@@ -133,14 +129,13 @@ def main():
         logger = Logger(os.path.join(args.out, 'log.txt'), title=title, resume=True)
     else:
         logger = Logger(os.path.join(args.out, 'log.txt'), title=title)
-        logger.set_names(['Train Loss', 'Train Loss X', 'Train Loss U',  'Valid Loss', 'Valid Acc.', 'Test Loss', 'Test Acc.'])
+        logger.set_names(['Train Loss', 'Train Loss X', 'Train Loss U', 'Valid Loss', 'Valid Acc.', 'Test Loss', 'Test Acc.'])
 
     writer = SummaryWriter(args.out)
     step = 0
     test_accs = []
     # Train and val
     for epoch in range(start_epoch, args.epochs):
-
         print('\nEpoch: [%d | %d] LR: %f' % (epoch + 1, args.epochs, state['lr']))
 
         train_loss, train_loss_x, train_loss_u = train(labeled_trainloader, unlabeled_trainloader, model, optimizer, ema_optimizer, train_criterion, epoch, use_cuda)
@@ -170,7 +165,7 @@ def main():
                 'ema_state_dict': ema_model.state_dict(),
                 'acc': val_acc,
                 'best_acc': best_acc,
-                'optimizer' : optimizer.state_dict(),
+                'optimizer': optimizer.state_dict(),
             }, is_best)
         test_accs.append(test_acc)
     logger.close()
@@ -184,7 +179,6 @@ def main():
 
 
 def train(labeled_trainloader, unlabeled_trainloader, model, optimizer, ema_optimizer, criterion, epoch, use_cuda):
-
     batch_time = AverageMeter()
     data_time = AverageMeter()
     losses = AverageMeter()
@@ -219,11 +213,11 @@ def train(labeled_trainloader, unlabeled_trainloader, model, optimizer, ema_opti
         # Transform label to one-hot
         targets_x = torch.zeros(batch_size, 10).scatter_(1, targets_x.view(-1,1).long(), 1)
 
+        # Skip .cuda() for CPU
         if use_cuda:
             inputs_x, targets_x = inputs_x.cuda(), targets_x.cuda(non_blocking=True)
             inputs_u = inputs_u.cuda()
             inputs_u2 = inputs_u2.cuda()
-
 
         with torch.no_grad():
             # compute guessed labels of unlabel samples
@@ -299,10 +293,9 @@ def train(labeled_trainloader, unlabeled_trainloader, model, optimizer, ema_opti
         bar.next()
     bar.finish()
 
-    return (losses.avg, losses_x.avg, losses_u.avg,)
+    return (losses.avg, losses_x.avg, losses_u.avg)
 
 def validate(valloader, model, criterion, epoch, use_cuda, mode):
-
     batch_time = AverageMeter()
     data_time = AverageMeter()
     losses = AverageMeter()
@@ -319,6 +312,7 @@ def validate(valloader, model, criterion, epoch, use_cuda, mode):
             # measure data loading time
             data_time.update(time.time() - end)
 
+            # Skip .cuda() for CPU
             if use_cuda:
                 inputs, targets = inputs.cuda(), targets.cuda(non_blocking=True)
             # compute output
@@ -388,7 +382,7 @@ class WeightEMA(object):
     def step(self):
         one_minus_alpha = 1.0 - self.alpha
         for param, ema_param in zip(self.params, self.ema_params):
-            if ema_param.dtype==torch.float32:
+            if ema_param.dtype == torch.float32:
                 ema_param.mul_(self.alpha)
                 ema_param.add_(param * one_minus_alpha)
                 # customized weight decay
@@ -403,7 +397,6 @@ def interleave_offsets(batch, nu):
         offsets.append(offsets[-1] + g)
     assert offsets[-1] == batch
     return offsets
-
 
 def interleave(xy, batch):
     nu = len(xy) - 1
